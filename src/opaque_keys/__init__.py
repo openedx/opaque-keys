@@ -95,7 +95,10 @@ class OpaqueKey(metaclass=OpaqueKeyMetaclass):
     Serialization of an :class:`OpaqueKey` is performed by using the :func:`unicode` builtin.
     Deserialization is performed by the :meth:`from_string` method.
     """
-    __slots__ = ('_initialized', 'deprecated')
+    # ``_hash`` caches the result of ``__hash__``. It is filled in lazily on the
+    # first call and is never pickled (see ``__hash__`` and ``__getstate__``).
+    __slots__ = ('_initialized', 'deprecated', '_hash')
+    _hash: int
 
     KEY_FIELDS: tuple[str, ...]  # pylint: disable=declare-non-slot
     CANONICAL_NAMESPACE: str  # pylint: disable=declare-non-slot
@@ -362,6 +365,9 @@ class OpaqueKey(metaclass=OpaqueKeyMetaclass):
 
     def __getstate__(self):
         # used by pickle to get fields on an unpickled object
+        # Only KEY_FIELDS and ``deprecated`` are pickled. Never add the cached
+        # ``_hash`` here: ``str`` hashes are randomized per process, so a hash
+        # computed in one process is wrong in every other one.
         pickleable_dict = {}
         for key in self.KEY_FIELDS:
             pickleable_dict[key] = getattr(self, key)
@@ -374,6 +380,8 @@ class OpaqueKey(metaclass=OpaqueKeyMetaclass):
         return tuple(getattr(self, field) for field in self.KEY_FIELDS) + (self.CANONICAL_NAMESPACE, self.deprecated)
 
     def __eq__(self, other) -> bool:
+        if self is other:
+            return True
         return isinstance(other, OpaqueKey) and self._key == other._key
 
     def __ne__(self, other) -> bool:
@@ -386,7 +394,18 @@ class OpaqueKey(metaclass=OpaqueKeyMetaclass):
         return self._key < other._key
 
     def __hash__(self) -> int:
-        return hash(self._key)
+        # Keys are immutable, so the hash is computed once and cached. Building
+        # ``_key`` (and hashing nested keys like a usage key's course key) is
+        # expensive, and keys are used heavily as dict keys and set members.
+        try:
+            return self._hash
+        except AttributeError:
+            key_hash = hash(self._key)
+            # Don't cache a hash computed before __init__ or __setstate__ has
+            # finished, because the key fields may not all be set yet.
+            if getattr(self, '_initialized', False):
+                object.__setattr__(self, '_hash', key_hash)
+            return key_hash
 
     def __repr__(self) -> str:
         key_field_repr = ', '.join(repr(getattr(self, key)) for key in self.KEY_FIELDS)

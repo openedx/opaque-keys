@@ -5,7 +5,7 @@ roundtripping.
 import copy
 import json
 import pickle
-from unittest import TestCase
+from unittest import TestCase, mock
 
 from opaque_keys import OpaqueKey, InvalidKeyError
 
@@ -286,3 +286,114 @@ class KeyTests(TestCase):
         self.assertEqual(ten, pickle.loads(pickle.dumps(ten)))
         self.assertEqual(deprecated_hex10, pickle.loads(pickle.dumps(deprecated_hex10)))
         self.assertEqual(dec_ten, pickle.loads(pickle.dumps(dec_ten)))
+
+
+class KeyHashCacheTests(TestCase):
+    """
+    Tests for the hash that OpaqueKey caches on each instance.
+
+    HexKey uses ``__slots__`` and Base10Key uses an instance ``__dict__``, so
+    every test covers both layouts.
+    """
+    # pylint: disable=protected-access
+
+    KEYS = (HexKey(10), HexKey(10, deprecated=True), Base10Key(10))
+
+    def test_hash_is_cached(self):
+        for key in (HexKey(10), HexKey(10, deprecated=True), Base10Key(10)):
+            with self.subTest(key=key):
+                self.assertFalse(hasattr(key, '_hash'))
+                key_hash = hash(key)
+                self.assertEqual(key_hash, hash(key._key))
+                self.assertEqual(key._hash, key_hash)
+
+                # Later calls use the cached value instead of rebuilding _key.
+                with mock.patch.object(type(key), '_key', new_callable=mock.PropertyMock) as key_prop:
+                    self.assertEqual(hash(key), key_hash)
+                    key_prop.assert_not_called()
+
+    def test_cached_hash_is_immutable(self):
+        key = HexKey(10)
+        hash(key)
+        with self.assertRaises(AttributeError):
+            key._hash = 0
+        with self.assertRaises(AttributeError):
+            del key._hash
+
+    def test_hash_not_cached_before_init_finishes(self):
+        # Hashing a half-built key must not cache a hash of the missing fields.
+        key = Base10Key.__new__(Base10Key)
+        object.__setattr__(key, 'deprecated', False)
+        hash(key)  # 'value' is still the class default, None
+        self.assertFalse(hasattr(key, '_hash'))
+
+        key.__setstate__({'value': 10, 'deprecated': False})
+        self.assertEqual(hash(key), hash(Base10Key(10)))
+        self.assertEqual(key, Base10Key(10))
+
+    def test_eq_identity_fast_path(self):
+        key = HexKey(10)
+        with mock.patch.object(HexKey, '_key', new_callable=mock.PropertyMock) as key_prop:
+            # assertEqual uses ==, with no identity shortcut of its own.
+            self.assertEqual(key, key)
+            key_prop.assert_not_called()
+
+    def test_pickle_leaves_out_cached_hash(self):
+        for key in self.KEYS:
+            hash(key)
+            state = key.__getstate__()
+            self.assertEqual(set(state), set(key.KEY_FIELDS) | {'deprecated'})
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with self.subTest(key=key, protocol=protocol):
+                    unpickled = pickle.loads(pickle.dumps(key, protocol=protocol))
+                    self.assertIsNot(unpickled, key)
+                    # The unpickled key computes its own hash on first use.
+                    self.assertFalse(hasattr(unpickled, '_hash'))
+                    self.assertEqual(unpickled, key)
+                    self.assertEqual(hash(unpickled), hash(key))
+                    self.assertEqual({key: 'found'}[unpickled], 'found')
+
+    def test_copies_hash_the_same(self):
+        for key in self.KEYS:
+            with self.subTest(key=key):
+                key_hash = hash(key)
+                self.assertEqual(hash(copy.copy(key)), key_hash)
+                self.assertEqual(hash(copy.deepcopy(key)), key_hash)
+                copied_dict = copy.deepcopy({key: 'found'})
+                self.assertEqual(copied_dict[type(key)(10, deprecated=key.deprecated)], 'found')
+
+    def test_replace_gets_its_own_hash(self):
+        hex10 = HexKey(10)
+        hash(hex10)  # fill the cache before replacing
+
+        hex11 = hex10.replace(value=11)
+        self.assertNotEqual(hex11, hex10)
+        self.assertEqual(hash(hex11), hash(HexKey(11)))
+
+        deprecated = hex10.replace(deprecated=True)
+        self.assertNotEqual(deprecated, hex10)
+        self.assertEqual(hash(deprecated), hash(HexKey(10, deprecated=True)))
+
+        back = hex11.replace(value=10)
+        self.assertIsNot(back, hex10)
+        self.assertEqual(back, hex10)
+        self.assertEqual(hash(back), hash(hex10))
+
+        lookup = {hex10: 'hex10', hex11: 'hex11', deprecated: 'deprecated'}
+        self.assertEqual(lookup[HexKey(10)], 'hex10')
+        self.assertEqual(lookup[HexKey(11)], 'hex11')
+        self.assertEqual(lookup[HexKey(10, deprecated=True)], 'deprecated')
+
+    def test_equal_keys_built_differently_hash_the_same(self):
+        hashed_first = HexKey(16)
+        hash(hashed_first)  # one side has a cached hash, the others don't
+        for other in (
+            DummyKey.from_string('hex:0x10'),
+            HexKey(value=16),
+            HexKey(11).replace(value=16),
+            pickle.loads(pickle.dumps(HexKey(16))),
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(other, hashed_first)
+                self.assertEqual(hash(other), hash(hashed_first))
+                self.assertEqual(len({hashed_first, other}), 1)
